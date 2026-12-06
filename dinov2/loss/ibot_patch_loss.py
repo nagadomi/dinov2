@@ -30,8 +30,9 @@ class iBOTPatchLoss(nn.Module):
         self.async_batch_center = None
 
     @torch.no_grad()
-    def softmax_center_teacher(self, teacher_patch_tokens, teacher_temp):
-        self.apply_center_update()
+    def softmax_center_teacher(self, teacher_patch_tokens, teacher_temp, apply_update=True):
+        if apply_update:
+            self.apply_center_update()
         # teacher centering and sharpening
         #
         # WARNING:
@@ -119,11 +120,17 @@ class iBOTPatchLoss(nn.Module):
 
     @torch.no_grad()
     def reduce_center_update(self, teacher_patch_tokens):
-        self.updated = False
-        self.len_teacher_patch_tokens = len(teacher_patch_tokens)
-        self.async_batch_center = torch.sum(teacher_patch_tokens.mean(1), dim=0, keepdim=True)
+        batch_center = torch.sum(teacher_patch_tokens.mean(1), dim=0, keepdim=True)
+        batch_len = len(teacher_patch_tokens)
         if dist.is_initialized():
-            self.reduce_handle = dist.all_reduce(self.async_batch_center, async_op=True)
+            dist.all_reduce(batch_center)
+        if self.updated:
+            self.async_batch_center = batch_center
+            self.len_teacher_patch_tokens = batch_len
+            self.updated = False
+        else:
+            self.async_batch_center = self.async_batch_center + batch_center
+            self.len_teacher_patch_tokens += batch_len
 
     @torch.no_grad()
     def apply_center_update(self):

@@ -222,7 +222,11 @@ def do_train(cfg, model, resume=False):
         transform=data_transform,
         target_transform=lambda _: (),
     )
-    remaining_samples = (max_iter - start_iter) * cfg.train.batch_size_per_gpu
+    grad_accum_steps = cfg.train.grad_accum_steps
+    if grad_accum_steps <= 0:
+        raise ValueError(f"train.grad_accum_steps must be positive, got {grad_accum_steps}")
+
+    remaining_samples = (max_iter - start_iter) * cfg.train.batch_size_per_gpu * grad_accum_steps
     sampler = torch.utils.data.RandomSampler(
         dataset,
         replacement=True,
@@ -248,15 +252,15 @@ def do_train(cfg, model, resume=False):
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
     header = "Training"
 
-    for data in metric_logger.log_every(
-        data_loader,
+    data_iter = iter(data_loader)
+    for _ in metric_logger.log_every(
+        range(start_iter, max_iter),
         10,
         header,
         max_iter,
         start_iter,
     ):
-        current_batch_size = data["collated_global_crops"].shape[0] / 2
-        if iteration > max_iter:
+        if iteration >= max_iter:
             return
 
         # apply schedules
@@ -268,10 +272,25 @@ def do_train(cfg, model, resume=False):
         last_layer_lr = last_layer_lr_schedule[iteration]
         apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
 
-        # compute losses
+        # compute losses (stream micro-batches sequentially to overlap CPU prefetch and GPU compute)
 
         optimizer.zero_grad(set_to_none=True)
-        loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
+        loss_dict = {}
+        current_batch_size = 0.0
+        loss_scale = 1.0 / grad_accum_steps
+        for _ in range(grad_accum_steps):
+            data = next(data_iter)
+            current_batch_size += data["collated_global_crops"].shape[0] / 2
+            micro_loss_dict = model.forward_backward(
+                data,
+                teacher_temp=teacher_temp,
+                loss_scale=loss_scale,
+                apply_center_update=False,
+            )
+            for k, v in micro_loss_dict.items():
+                loss_dict[k] = loss_dict[k] + v.detach() if k in loss_dict else v.detach()
+        model.apply_center_update()
+        loss_dict = {k: v / grad_accum_steps for k, v in loss_dict.items()}
 
         # clip gradients
 
@@ -329,13 +348,16 @@ def main(args):
     if args.num_samples is not None:
         if args.num_samples <= 0:
             raise ValueError(f"--num-samples must be positive, got {args.num_samples}")
-        global_batch_size = cfg.train.batch_size_per_gpu * distributed.get_global_size()
-        epoch_length = max(1, math.ceil(args.num_samples / global_batch_size))
+        grad_accum_steps = cfg.train.grad_accum_steps
+        if grad_accum_steps <= 0:
+            raise ValueError(f"train.grad_accum_steps must be positive, got {grad_accum_steps}")
+        effective_batch_size = cfg.train.batch_size_per_gpu * grad_accum_steps * distributed.get_global_size()
+        epoch_length = max(1, math.ceil(args.num_samples / effective_batch_size))
         cfg.train.OFFICIAL_EPOCH_LENGTH = epoch_length
         write_config(cfg, cfg.train.output_dir)
         logger.info(
             f"Overriding OFFICIAL_EPOCH_LENGTH to {epoch_length} "
-            f"(num_samples={args.num_samples}, global_batch_size={global_batch_size})"
+            f"(num_samples={args.num_samples}, effective_batch_size={effective_batch_size})"
         )
 
     model = SSLMetaArch(cfg).to(torch.device("cuda"))

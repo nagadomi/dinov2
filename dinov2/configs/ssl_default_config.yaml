@@ -60,6 +60,7 @@ ibot:
   head_hidden_dim: 2048
 train:
   batch_size_per_gpu: 64
+  grad_accum_steps: 1
   dataset_path: ImageNet:split=TRAIN
   output_dir: .
   saveckp_freq: 20

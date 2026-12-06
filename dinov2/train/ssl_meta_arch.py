@@ -195,7 +195,7 @@ class SSLMetaArch(nn.Module):
         else:
             loss.backward()
 
-    def forward_backward(self, images, teacher_temp):
+    def forward_backward(self, images, teacher_temp, loss_scale=1.0, apply_center_update=True):
         n_global_crops = 2
         assert n_global_crops == 2
         n_local_crops = self.cfg.crops.local_crops_number
@@ -269,13 +269,15 @@ class SSLMetaArch(nn.Module):
 
             if self.cfg.train.centering == "centering":
                 teacher_dino_softmaxed_centered_list = self.dino_loss.softmax_center_teacher(
-                    teacher_cls_tokens_after_head, teacher_temp=teacher_temp
+                    teacher_cls_tokens_after_head, teacher_temp=teacher_temp, apply_update=apply_center_update
                 ).view(n_global_crops_teacher, -1, *teacher_cls_tokens_after_head.shape[1:])
                 self.dino_loss.update_center(teacher_cls_tokens_after_head)
                 if do_ibot:
                     masked_teacher_patch_tokens_after_head = masked_teacher_patch_tokens_after_head.unsqueeze(0)
                     masked_teacher_ibot_softmaxed_centered = self.ibot_patch_loss.softmax_center_teacher(
-                        masked_teacher_patch_tokens_after_head[:, :n_masked_patches], teacher_temp=teacher_temp
+                        masked_teacher_patch_tokens_after_head[:, :n_masked_patches],
+                        teacher_temp=teacher_temp,
+                        apply_update=apply_center_update,
                     )
                     masked_teacher_ibot_softmaxed_centered = masked_teacher_ibot_softmaxed_centered.squeeze(0)
                     self.ibot_patch_loss.update_center(masked_teacher_patch_tokens_after_head[:n_masked_patches])
@@ -417,9 +419,16 @@ class SSLMetaArch(nn.Module):
             # accumulate loss
             loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
 
-        self.backprop_loss(loss_accumulator)
+        self.backprop_loss(loss_accumulator * loss_scale)
 
         return loss_dict
+
+    def apply_center_update(self):
+        if self.cfg.train.centering == "centering":
+            if self.do_dino:
+                self.dino_loss.apply_center_update()
+            if self.do_ibot:
+                self.ibot_patch_loss.apply_center_update()
 
     def update_teacher(self, m):
         student_param_list = []

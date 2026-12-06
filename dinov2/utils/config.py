@@ -22,8 +22,15 @@ def apply_scaling_rules_to_cfg(cfg):  # to fix
     if cfg.optim.scaling_rule == "sqrt_wrt_1024":
         base_lr = cfg.optim.base_lr
         cfg.optim.lr = base_lr
-        cfg.optim.lr *= math.sqrt(cfg.train.batch_size_per_gpu * distributed.get_global_size() / 1024.0)
-        logger.info(f"sqrt scaling learning rate; base: {base_lr}, new: {cfg.optim.lr}")
+        grad_accum_steps = getattr(cfg.train, "grad_accum_steps", 1)
+        if grad_accum_steps <= 0:
+            raise ValueError(f"train.grad_accum_steps must be positive, got {grad_accum_steps}")
+        effective_batch_size = cfg.train.batch_size_per_gpu * grad_accum_steps * distributed.get_global_size()
+        cfg.optim.lr *= math.sqrt(effective_batch_size / 1024.0)
+        logger.info(
+            f"sqrt scaling learning rate; base: {base_lr}, new: {cfg.optim.lr} "
+            f"(effective_batch_size={effective_batch_size})"
+        )
     else:
         raise NotImplementedError
     return cfg
