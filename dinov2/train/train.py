@@ -16,7 +16,7 @@ from dinov2.data import make_dataset
 from dinov2.data import collate_data_and_cast, DataAugmentationDINO, CellAugmentationDINO, MaskingGenerator
 import dinov2.distributed as distributed
 from dinov2.logging import MetricLogger
-from dinov2.utils.config import setup, write_config
+from dinov2.utils.config import setup
 from dinov2.utils.utils import CosineScheduler
 
 from dinov2.train.ssl_meta_arch import SSLMetaArch
@@ -52,12 +52,6 @@ For python-based LazyConfig, use "path.key=value".
         default="",
         type=str,
         help="Output directory to save logs and checkpoints",
-    )
-    parser.add_argument(
-        "--num-samples",
-        default=None,
-        type=int,
-        help="Number of randomly sampled images per epoch (overrides train.OFFICIAL_EPOCH_LENGTH)",
     )
 
     return parser
@@ -347,21 +341,6 @@ def do_train(cfg, model, resume=False):
 
 def main(args):
     cfg = setup(args)
-
-    if args.num_samples is not None:
-        if args.num_samples <= 0:
-            raise ValueError(f"--num-samples must be positive, got {args.num_samples}")
-        grad_accum_steps = cfg.train.grad_accum_steps
-        if grad_accum_steps <= 0:
-            raise ValueError(f"train.grad_accum_steps must be positive, got {grad_accum_steps}")
-        effective_batch_size = cfg.train.batch_size_per_gpu * grad_accum_steps * distributed.get_global_size()
-        epoch_length = max(1, math.ceil(args.num_samples / effective_batch_size))
-        cfg.train.OFFICIAL_EPOCH_LENGTH = epoch_length
-        write_config(cfg, cfg.train.output_dir)
-        logger.info(
-            f"Overriding OFFICIAL_EPOCH_LENGTH to {epoch_length} "
-            f"(num_samples={args.num_samples}, effective_batch_size={effective_batch_size})"
-        )
 
     model = SSLMetaArch(cfg).to(torch.device("cuda"))
     model.prepare_for_distributed_training()
