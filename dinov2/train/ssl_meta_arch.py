@@ -5,6 +5,7 @@
 
 from functools import partial
 import logging
+import os
 
 import torch
 from torch import nn
@@ -12,17 +13,19 @@ from torch import nn
 from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
 from dinov2.models import build_model_from_cfg
 from dinov2.layers import DINOHead
+import dinov2.distributed as distributed
 from dinov2.utils.utils import has_batchnorms
 from dinov2.utils.param_groups import get_params_groups_with_decay, fuse_params_groups
-from dinov2.fsdp import get_fsdp_wrapper, ShardedGradScaler, get_fsdp_modules, reshard_fsdp_model
-
-from dinov2.models.vision_transformer import BlockChunk
 
 
+XFORMERS_ENABLED = os.environ.get("XFORMERS_DISABLED") is None
 try:
-    from xformers.ops import fmha
+    if XFORMERS_ENABLED:
+        from xformers.ops import fmha
+    else:
+        raise ImportError
 except ImportError:
-    raise AssertionError("xFormers is required for training")
+    fmha = None
 
 
 logger = logging.getLogger("dinov2")
@@ -32,7 +35,19 @@ class SSLMetaArch(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
-        self.fp16_scaler = ShardedGradScaler() if cfg.compute_precision.grad_scaler else None
+        dtype_dict = {
+            "fp32": torch.float32,
+            "fp16": torch.float16,
+            "bf16": torch.bfloat16,
+        }
+        param_dtype_str = cfg.compute_precision.student.backbone.mixed_precision.param_dtype
+        self.amp_dtype = dtype_dict[param_dtype_str]
+        self.use_amp = self.amp_dtype in (torch.float16, torch.bfloat16)
+        self.fp16_scaler = (
+            torch.amp.GradScaler("cuda")
+            if (cfg.compute_precision.grad_scaler and self.amp_dtype == torch.float16)
+            else None
+        )
 
         student_model_dict = dict()
         teacher_model_dict = dict()
@@ -110,8 +125,6 @@ class SSLMetaArch(nn.Module):
             else:
                 logger.info("OPTIONS -- IBOT -- head shared with DINO")
 
-        self.need_to_synchronize_fsdp_streams = True
-
         self.student = nn.ModuleDict(student_model_dict)
         self.teacher = nn.ModuleDict(teacher_model_dict)
 
@@ -157,44 +170,49 @@ class SSLMetaArch(nn.Module):
         @torch.no_grad()
         def get_teacher_output():
             x, n_global_crops_teacher = global_crops, n_global_crops
-            teacher_backbone_output_dict = self.teacher.backbone(x, is_training=True)
-            teacher_cls_tokens = teacher_backbone_output_dict["x_norm_clstoken"]
-            teacher_cls_tokens = teacher_cls_tokens.chunk(n_global_crops_teacher)
-            # watch out: these are chunked and cat'd in reverse so A is matched to B in the global crops dino loss
-            teacher_cls_tokens = torch.cat((teacher_cls_tokens[1], teacher_cls_tokens[0]))
-            ibot_teacher_patch_tokens = teacher_backbone_output_dict["x_norm_patchtokens"]
-            _dim = ibot_teacher_patch_tokens.shape[-1]
-            n_cls_tokens = teacher_cls_tokens.shape[0]
+            with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
+                teacher_backbone_output_dict = self.teacher.backbone(x, is_training=True)
+                teacher_cls_tokens = teacher_backbone_output_dict["x_norm_clstoken"]
+                teacher_cls_tokens = teacher_cls_tokens.chunk(n_global_crops_teacher)
+                # watch out: these are chunked and cat'd in reverse so A is matched to B in the global crops dino loss
+                teacher_cls_tokens = torch.cat((teacher_cls_tokens[1], teacher_cls_tokens[0]))
+                ibot_teacher_patch_tokens = teacher_backbone_output_dict["x_norm_patchtokens"]
+                _dim = ibot_teacher_patch_tokens.shape[-1]
+                n_cls_tokens = teacher_cls_tokens.shape[0]
 
-            if do_ibot and not self.ibot_separate_head:
-                buffer_tensor_teacher = ibot_teacher_patch_tokens.new_zeros(upperbound + n_cls_tokens, _dim)
-                buffer_tensor_teacher[:n_cls_tokens].copy_(teacher_cls_tokens)
-                torch.index_select(
-                    ibot_teacher_patch_tokens.flatten(0, 1),
-                    dim=0,
-                    index=mask_indices_list,
-                    out=buffer_tensor_teacher[n_cls_tokens : n_cls_tokens + n_masked_patches],
-                )
-                tokens_after_head = self.teacher.dino_head(buffer_tensor_teacher)
-                teacher_cls_tokens_after_head = tokens_after_head[:n_cls_tokens]
-                masked_teacher_patch_tokens_after_head = tokens_after_head[
-                    n_cls_tokens : n_cls_tokens + n_masked_patches
-                ]
-            elif do_ibot and self.ibot_separate_head:
-                buffer_tensor_teacher = ibot_teacher_patch_tokens.new_zeros(upperbound, _dim)
-                torch.index_select(
-                    ibot_teacher_patch_tokens.flatten(0, 1),
-                    dim=0,
-                    index=mask_indices_list,
-                    out=buffer_tensor_teacher[:n_masked_patches],
-                )
-                teacher_cls_tokens_after_head = self.teacher.dino_head(teacher_cls_tokens)
-                masked_teacher_patch_tokens_after_head = self.teacher.ibot_head(buffer_tensor_teacher)[
-                    :n_masked_patches
-                ]
-            else:
-                teacher_cls_tokens_after_head = self.teacher.dino_head(teacher_cls_tokens)
-                masked_teacher_ibot_softmaxed_centered = None
+                if do_ibot and not self.ibot_separate_head:
+                    buffer_tensor_teacher = ibot_teacher_patch_tokens.new_zeros(upperbound + n_cls_tokens, _dim)
+                    buffer_tensor_teacher[:n_cls_tokens].copy_(teacher_cls_tokens)
+                    torch.index_select(
+                        ibot_teacher_patch_tokens.flatten(0, 1),
+                        dim=0,
+                        index=mask_indices_list,
+                        out=buffer_tensor_teacher[n_cls_tokens : n_cls_tokens + n_masked_patches],
+                    )
+                    tokens_after_head = self.teacher.dino_head(buffer_tensor_teacher)
+                    teacher_cls_tokens_after_head = tokens_after_head[:n_cls_tokens]
+                    masked_teacher_patch_tokens_after_head = tokens_after_head[
+                        n_cls_tokens : n_cls_tokens + n_masked_patches
+                    ]
+                elif do_ibot and self.ibot_separate_head:
+                    buffer_tensor_teacher = ibot_teacher_patch_tokens.new_zeros(upperbound, _dim)
+                    torch.index_select(
+                        ibot_teacher_patch_tokens.flatten(0, 1),
+                        dim=0,
+                        index=mask_indices_list,
+                        out=buffer_tensor_teacher[:n_masked_patches],
+                    )
+                    teacher_cls_tokens_after_head = self.teacher.dino_head(teacher_cls_tokens)
+                    masked_teacher_patch_tokens_after_head = self.teacher.ibot_head(buffer_tensor_teacher)[
+                        :n_masked_patches
+                    ]
+                else:
+                    teacher_cls_tokens_after_head = self.teacher.dino_head(teacher_cls_tokens)
+                    masked_teacher_ibot_softmaxed_centered = None
+
+            teacher_cls_tokens_after_head = teacher_cls_tokens_after_head.float()
+            if do_ibot:
+                masked_teacher_patch_tokens_after_head = masked_teacher_patch_tokens_after_head.float()
 
             if self.cfg.train.centering == "centering":
                 teacher_dino_softmaxed_centered_list = self.dino_loss.softmax_center_teacher(
@@ -227,53 +245,64 @@ class SSLMetaArch(nn.Module):
             return teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered
 
         teacher_dino_softmaxed_centered_list, masked_teacher_ibot_softmaxed_centered = get_teacher_output()
-        reshard_fsdp_model(self.teacher)
 
         loss_dict = {}
 
         loss_accumulator = 0  # for backprop
-        student_global_backbone_output_dict, student_local_backbone_output_dict = self.student.backbone(
-            [global_crops, local_crops], masks=[masks, None], is_training=True
-        )
-
-        inputs_for_student_head_list = []
-
-        # 1a: local crops cls tokens
-        student_local_cls_tokens = student_local_backbone_output_dict["x_norm_clstoken"]
-        inputs_for_student_head_list.append(student_local_cls_tokens.unsqueeze(0))
-
-        # 1b: global crops cls tokens
-        student_global_cls_tokens = student_global_backbone_output_dict["x_norm_clstoken"]
-        inputs_for_student_head_list.append(student_global_cls_tokens.unsqueeze(0))
-
-        # 1c: global crops patch tokens
-        if do_ibot:
-            _dim = student_global_backbone_output_dict["x_norm_clstoken"].shape[-1]
-            ibot_student_patch_tokens = student_global_backbone_output_dict["x_norm_patchtokens"]
-            buffer_tensor_patch_tokens = ibot_student_patch_tokens.new_zeros(upperbound, _dim)
-            buffer_tensor_patch_tokens[:n_masked_patches].copy_(
-                torch.index_select(ibot_student_patch_tokens.flatten(0, 1), dim=0, index=mask_indices_list)
+        with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
+            student_global_backbone_output_dict, student_local_backbone_output_dict = self.student.backbone(
+                [global_crops, local_crops], masks=[masks, None], is_training=True
             )
-            if not self.ibot_separate_head:
-                inputs_for_student_head_list.append(buffer_tensor_patch_tokens.unsqueeze(0))
+
+            inputs_for_student_head_list = []
+
+            # 1a: local crops cls tokens
+            student_local_cls_tokens = student_local_backbone_output_dict["x_norm_clstoken"]
+            inputs_for_student_head_list.append(student_local_cls_tokens.unsqueeze(0))
+
+            # 1b: global crops cls tokens
+            student_global_cls_tokens = student_global_backbone_output_dict["x_norm_clstoken"]
+            inputs_for_student_head_list.append(student_global_cls_tokens.unsqueeze(0))
+
+            # 1c: global crops patch tokens
+            if do_ibot:
+                _dim = student_global_backbone_output_dict["x_norm_clstoken"].shape[-1]
+                ibot_student_patch_tokens = student_global_backbone_output_dict["x_norm_patchtokens"]
+                buffer_tensor_patch_tokens = ibot_student_patch_tokens.new_zeros(upperbound, _dim)
+                buffer_tensor_patch_tokens[:n_masked_patches].copy_(
+                    torch.index_select(ibot_student_patch_tokens.flatten(0, 1), dim=0, index=mask_indices_list)
+                )
+                if not self.ibot_separate_head:
+                    inputs_for_student_head_list.append(buffer_tensor_patch_tokens.unsqueeze(0))
+                else:
+                    student_global_masked_patch_tokens_after_head = self.student.ibot_head(buffer_tensor_patch_tokens)[
+                        :n_masked_patches
+                    ]
+
+            # 2: run
+            if fmha is not None:
+                _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
+                outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
             else:
-                student_global_masked_patch_tokens_after_head = self.student.ibot_head(buffer_tensor_patch_tokens)[
-                    :n_masked_patches
-                ]
+                cat_inputs = torch.cat(inputs_for_student_head_list, dim=1)
+                cat_outputs = self.student.dino_head(cat_inputs)
+                split_sizes = [t.shape[1] for t in inputs_for_student_head_list]
+                outputs_list = list(torch.split(cat_outputs, split_sizes, dim=1))
 
-        # 2: run
-        _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
-        outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
+            # 3a: local crops cls tokens
+            student_local_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)
 
-        # 3a: local crops cls tokens
-        student_local_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)
+            # 3b: global crops cls tokens
+            student_global_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)
 
-        # 3b: global crops cls tokens
-        student_global_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)
+            # 3c: global crops patch tokens
+            if do_ibot and not self.ibot_separate_head:
+                student_global_masked_patch_tokens_after_head = outputs_list.pop(0).squeeze(0)[:n_masked_patches]
 
-        # 3c: global crops patch tokens
-        if do_ibot and not self.ibot_separate_head:
-            student_global_masked_patch_tokens_after_head = outputs_list.pop(0).squeeze(0)[:n_masked_patches]
+        student_local_cls_tokens_after_head = student_local_cls_tokens_after_head.float()
+        student_global_cls_tokens_after_head = student_global_cls_tokens_after_head.float()
+        if do_ibot:
+            student_global_masked_patch_tokens_after_head = student_global_masked_patch_tokens_after_head.float()
 
         if n_local_crops > 0:
             dino_local_crops_loss = self.dino_loss(
@@ -341,26 +370,15 @@ class SSLMetaArch(nn.Module):
 
         self.backprop_loss(loss_accumulator)
 
-        self.fsdp_synchronize_streams()
-
         return loss_dict
-
-    def fsdp_synchronize_streams(self):
-        if self.need_to_synchronize_fsdp_streams:
-            torch.cuda.synchronize()
-            self.student.dino_head._streams = (
-                self.teacher.dino_head._streams
-            ) = self.student.backbone._streams = self.teacher.backbone._streams
-            self.need_to_synchronize_fsdp_streams = False
 
     def update_teacher(self, m):
         student_param_list = []
         teacher_param_list = []
         with torch.no_grad():
             for k in self.student.keys():
-                for ms, mt in zip(get_fsdp_modules(self.student[k]), get_fsdp_modules(self.teacher[k])):
-                    student_param_list += ms.params
-                    teacher_param_list += mt.params
+                student_param_list.extend(self.student[k].parameters())
+                teacher_param_list.extend(self.teacher[k].parameters())
             torch._foreach_mul_(teacher_param_list, m)
             torch._foreach_add_(teacher_param_list, student_param_list, alpha=1 - m)
 
@@ -388,13 +406,10 @@ class SSLMetaArch(nn.Module):
         return all_params_groups
 
     def prepare_for_distributed_training(self):
-        logger.info("DISTRIBUTED FSDP -- preparing model for distributed training")
+        if distributed.get_global_size() > 1:
+            raise NotImplementedError("Multi-GPU training is not supported without FSDP/DDP wrapping")
+        logger.info(f"AMP ({self.amp_dtype}) -- syncing initial teacher weights from student")
         if has_batchnorms(self.student):
             raise NotImplementedError
-        # below will synchronize all student subnetworks across gpus:
-        for k, v in self.student.items():
+        for k in self.student.keys():
             self.teacher[k].load_state_dict(self.student[k].state_dict())
-            student_model_cfg = self.cfg.compute_precision.student[k]
-            self.student[k] = get_fsdp_wrapper(student_model_cfg, modules_to_wrap={BlockChunk})(self.student[k])
-            teacher_model_cfg = self.cfg.compute_precision.teacher[k]
-            self.teacher[k] = get_fsdp_wrapper(teacher_model_cfg, modules_to_wrap={BlockChunk})(self.teacher[k])

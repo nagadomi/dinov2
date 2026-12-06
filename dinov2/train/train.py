@@ -9,15 +9,14 @@ import math
 import os
 from functools import partial
 
-from fvcore.common.checkpoint import PeriodicCheckpointer
+from dinov2.utils.checkpoint import Checkpointer, PeriodicCheckpointer
 import torch
 
 from dinov2.data import SamplerType, make_data_loader, make_dataset
 from dinov2.data import collate_data_and_cast, DataAugmentationDINO, CellAugmentationDINO, MaskingGenerator
 import dinov2.distributed as distributed
-from dinov2.fsdp import FSDPCheckpointer
 from dinov2.logging import MetricLogger
-from dinov2.utils.config import setup
+from dinov2.utils.config import setup, write_config
 from dinov2.utils.utils import CosineScheduler
 
 from dinov2.train.ssl_meta_arch import SSLMetaArch
@@ -53,6 +52,12 @@ For python-based LazyConfig, use "path.key=value".
         default="",
         type=str,
         help="Output directory to save logs and checkpoints",
+    )
+    parser.add_argument(
+        "--num-samples",
+        default=None,
+        type=int,
+        help="Number of randomly sampled images per epoch (overrides train.OFFICIAL_EPOCH_LENGTH)",
     )
 
     return parser
@@ -133,7 +138,7 @@ def do_test(cfg, model, iteration):
 
 def do_train(cfg, model, resume=False):
     model.train()
-    inputs_dtype = torch.half
+    inputs_dtype = model.amp_dtype
     fp16_scaler = model.fp16_scaler  # for mixed precision training
 
     # setup optimizer
@@ -148,7 +153,13 @@ def do_train(cfg, model, resume=False):
     ) = build_schedulers(cfg)
 
     # checkpointer
-    checkpointer = FSDPCheckpointer(model, cfg.train.output_dir, optimizer=optimizer, save_to_disk=True)
+    checkpointer = Checkpointer(
+        model,
+        cfg.train.output_dir,
+        optimizer=optimizer,
+        fp16_scaler=fp16_scaler,
+        save_to_disk=distributed.is_main_process(),
+    )
 
     start_iter = checkpointer.resume_or_load(cfg.MODEL.WEIGHTS, resume=resume).get("iteration", -1) + 1
 
@@ -259,13 +270,13 @@ def do_train(cfg, model, resume=False):
             if cfg.optim.clip_grad:
                 fp16_scaler.unscale_(optimizer)
                 for v in model.student.values():
-                    v.clip_grad_norm_(cfg.optim.clip_grad)
+                    torch.nn.utils.clip_grad_norm_(v.parameters(), cfg.optim.clip_grad)
             fp16_scaler.step(optimizer)
             fp16_scaler.update()
         else:
             if cfg.optim.clip_grad:
                 for v in model.student.values():
-                    v.clip_grad_norm_(cfg.optim.clip_grad)
+                    torch.nn.utils.clip_grad_norm_(v.parameters(), cfg.optim.clip_grad)
             optimizer.step()
 
         # perform teacher EMA update
@@ -306,13 +317,25 @@ def do_train(cfg, model, resume=False):
 def main(args):
     cfg = setup(args)
 
+    if args.num_samples is not None:
+        if args.num_samples <= 0:
+            raise ValueError(f"--num-samples must be positive, got {args.num_samples}")
+        global_batch_size = cfg.train.batch_size_per_gpu * distributed.get_global_size()
+        epoch_length = max(1, math.ceil(args.num_samples / global_batch_size))
+        cfg.train.OFFICIAL_EPOCH_LENGTH = epoch_length
+        write_config(cfg, cfg.train.output_dir)
+        logger.info(
+            f"Overriding OFFICIAL_EPOCH_LENGTH to {epoch_length} "
+            f"(num_samples={args.num_samples}, global_batch_size={global_batch_size})"
+        )
+
     model = SSLMetaArch(cfg).to(torch.device("cuda"))
     model.prepare_for_distributed_training()
 
     logger.info("Model:\n{}".format(model))
     if args.eval_only:
         iteration = (
-            FSDPCheckpointer(model, save_dir=cfg.train.output_dir)
+            Checkpointer(model, save_dir=cfg.train.output_dir, save_to_disk=distributed.is_main_process())
             .resume_or_load(cfg.MODEL.WEIGHTS, resume=not args.no_resume)
             .get("iteration", -1)
             + 1

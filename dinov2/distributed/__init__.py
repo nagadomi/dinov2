@@ -254,6 +254,11 @@ def enable(*, set_cuda_current_device: bool = True, overwrite: bool = False, all
     if set_cuda_current_device:
         torch.cuda.set_device(torch_env.local_rank)
 
+    if torch_env.world_size == 1:
+        _LOCAL_RANK = torch_env.local_rank
+        _LOCAL_WORLD_SIZE = torch_env.local_world_size
+        return
+
     if allow_nccl_timeout:
         # This allows to use torch distributed timeout in a NCCL backend
         key, value = "NCCL_ASYNC_ERROR_HANDLING", "1"
