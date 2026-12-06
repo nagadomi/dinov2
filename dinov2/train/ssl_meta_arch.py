@@ -5,9 +5,11 @@
 
 from functools import partial
 import logging
+import math
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
 from dinov2.models import build_model_from_cfg
@@ -18,6 +20,70 @@ from dinov2.utils.param_groups import get_params_groups_with_decay, fuse_params_
 
 
 logger = logging.getLogger("dinov2")
+
+
+def _interpolate_pos_embed(pos_embed: torch.Tensor, target_num_tokens: int, backbone: nn.Module) -> torch.Tensor:
+    src_num_patches = pos_embed.shape[1] - 1
+    dst_num_patches = target_num_tokens - 1
+    if src_num_patches == dst_num_patches:
+        return pos_embed
+
+    src_grid = int(math.isqrt(src_num_patches))
+    dst_grid = int(math.isqrt(dst_num_patches))
+    if src_grid * src_grid != src_num_patches or dst_grid * dst_grid != dst_num_patches:
+        raise ValueError(
+            f"Cannot interpolate pos_embed from {pos_embed.shape[1]} tokens to {target_num_tokens} tokens"
+        )
+
+    previous_dtype = pos_embed.dtype
+    pos_embed = pos_embed.float()
+    cls_pos_embed = pos_embed[:, :1]
+    patch_pos_embed = pos_embed[:, 1:]
+    dim = pos_embed.shape[-1]
+
+    kwargs = {}
+    interpolate_offset = getattr(backbone, "interpolate_offset", 0.0)
+    if interpolate_offset:
+        scale = float(dst_grid + interpolate_offset) / src_grid
+        kwargs["scale_factor"] = (scale, scale)
+    else:
+        kwargs["size"] = (dst_grid, dst_grid)
+
+    patch_pos_embed = F.interpolate(
+        patch_pos_embed.reshape(1, src_grid, src_grid, dim).permute(0, 3, 1, 2),
+        mode="bicubic",
+        antialias=getattr(backbone, "interpolate_antialias", False),
+        **kwargs,
+    )
+    patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).reshape(1, -1, dim)
+    return torch.cat((cls_pos_embed, patch_pos_embed), dim=1).to(previous_dtype)
+
+
+def _load_pretrained_backbone_weights(backbone: nn.Module, weights_path: str) -> None:
+    chkpt = torch.load(weights_path, map_location="cpu", weights_only=False)
+    if isinstance(chkpt, dict):
+        if "teacher" in chkpt and isinstance(chkpt["teacher"], dict):
+            state_dict = chkpt["teacher"]
+        elif "model" in chkpt and isinstance(chkpt["model"], dict):
+            state_dict = chkpt["model"]
+        else:
+            state_dict = chkpt
+    else:
+        raise RuntimeError(f"Unsupported pretrained weights format in {weights_path}")
+
+    state_dict = {k.removeprefix("module."): v for k, v in state_dict.items()}
+    if any(k.startswith("backbone.") for k in state_dict):
+        state_dict = {k.removeprefix("backbone."): v for k, v in state_dict.items() if k.startswith("backbone.")}
+
+    if "pos_embed" in state_dict and hasattr(backbone, "pos_embed"):
+        src_shape = tuple(state_dict["pos_embed"].shape)
+        dst_shape = tuple(backbone.pos_embed.shape)
+        if src_shape != dst_shape:
+            logger.info(f"Interpolating pretrained pos_embed from {src_shape} to {dst_shape}")
+            state_dict["pos_embed"] = _interpolate_pos_embed(state_dict["pos_embed"], dst_shape[1], backbone)
+
+    msg = backbone.load_state_dict(state_dict, strict=False)
+    logger.info(f"OPTIONS -- pretrained weights: loaded from {weights_path} with msg: {msg}")
 
 
 class SSLMetaArch(nn.Module):
@@ -47,9 +113,7 @@ class SSLMetaArch(nn.Module):
         logger.info(f"OPTIONS -- architecture : embed_dim: {embed_dim}")
 
         if cfg.student.pretrained_weights:
-            chkpt = torch.load(cfg.student.pretrained_weights)
-            logger.info(f"OPTIONS -- pretrained weights: loading from {cfg.student.pretrained_weights}")
-            student_backbone.load_state_dict(chkpt["model"], strict=False)
+            _load_pretrained_backbone_weights(student_backbone, cfg.student.pretrained_weights)
 
         self.embed_dim = embed_dim
         self.dino_out_dim = cfg.dino.head_n_prototypes
