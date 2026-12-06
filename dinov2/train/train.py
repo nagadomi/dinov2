@@ -12,7 +12,7 @@ from functools import partial
 from dinov2.utils.checkpoint import Checkpointer, PeriodicCheckpointer
 import torch
 
-from dinov2.data import SamplerType, make_data_loader, make_dataset
+from dinov2.data import make_dataset
 from dinov2.data import collate_data_and_cast, DataAugmentationDINO, CellAugmentationDINO, MaskingGenerator
 import dinov2.distributed as distributed
 from dinov2.logging import MetricLogger
@@ -166,6 +166,10 @@ def do_train(cfg, model, resume=False):
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH
 
+    if start_iter >= max_iter:
+        logger.info(f"Training already completed (start_iter={start_iter} >= max_iter={max_iter})")
+        return {}
+
     periodic_checkpointer = PeriodicCheckpointer(
         checkpointer,
         period=3 * OFFICIAL_EPOCH_LENGTH,
@@ -216,16 +220,19 @@ def do_train(cfg, model, resume=False):
         transform=data_transform,
         target_transform=lambda _: (),
     )
-    # sampler_type = SamplerType.INFINITE
-    sampler_type = SamplerType.SHARDED_INFINITE
-    data_loader = make_data_loader(
-        dataset=dataset,
+    remaining_samples = (max_iter - start_iter) * cfg.train.batch_size_per_gpu
+    sampler = torch.utils.data.RandomSampler(
+        dataset,
+        replacement=True,
+        num_samples=remaining_samples,
+        generator=torch.Generator().manual_seed(cfg.train.seed + start_iter),
+    )
+    data_loader = torch.utils.data.DataLoader(
+        dataset,
+        sampler=sampler,
         batch_size=cfg.train.batch_size_per_gpu,
         num_workers=cfg.train.num_workers,
-        shuffle=True,
-        seed=start_iter,  # TODO: Fix this -- cfg.train.seed
-        sampler_type=sampler_type,
-        sampler_advance=0,  # TODO(qas): fix this -- start_iter * cfg.train.batch_size_per_gpu,
+        pin_memory=True,
         drop_last=True,
         collate_fn=collate_fn,
     )

@@ -13,7 +13,7 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
 
 
 class ImageDir(ExtendedVisionDataset):
-    """Unlabeled image directory dataset supporting flat or nested folders."""
+    """Unlabeled flat image directory dataset using os.listdir (no per-file stat)."""
 
     def __init__(
         self,
@@ -30,24 +30,21 @@ class ImageDir(ExtendedVisionDataset):
         if not os.path.isdir(target_dir):
             raise ValueError(f'Image directory does not exist: "{target_dir}"')
 
-        image_paths: List[str] = []
-        for dirpath, _, filenames in os.walk(target_dir):
-            for filename in filenames:
-                if filename.lower().endswith(IMAGE_EXTENSIONS):
-                    image_paths.append(os.path.join(dirpath, filename))
-        image_paths.sort()
-
-        if not image_paths:
+        filenames: List[str] = [f for f in os.listdir(target_dir) if f.lower().endswith(IMAGE_EXTENSIONS)]
+        filenames.sort()
+        if not filenames:
             raise ValueError(f'No supported image files found in "{target_dir}"')
 
-        self._image_paths = image_paths
+        self._base_dir = target_dir
+        self._filenames = filenames
 
     def get_image_data(self, index: int) -> bytes:
-        with open(self._image_paths[index], mode="rb") as f:
+        path = os.path.join(self._base_dir, self._filenames[index])
+        with open(path, mode="rb") as f:
             return f.read()
 
     def get_target(self, index: int) -> int:
         return 0
 
     def __len__(self) -> int:
-        return len(self._image_paths)
+        return len(self._filenames)
