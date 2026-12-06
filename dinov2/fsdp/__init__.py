@@ -9,7 +9,7 @@ from typing import Any
 import torch
 import dinov2.distributed as distributed
 from functools import partial
-from fvcore.common.checkpoint import Checkpointer
+from dinov2.utils.checkpoint import Checkpointer
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import ShardingStrategy
 from torch.distributed.fsdp import MixedPrecision
@@ -103,11 +103,12 @@ class FSDPCheckpointer(Checkpointer):
             data[key] = obj.state_dict()
         data.update(kwargs)
 
+        os.makedirs(self.save_dir, exist_ok=True)
         basename = f"{name}.{rankstr()}.pth"
         save_file = os.path.join(self.save_dir, basename)
         assert os.path.basename(save_file) == basename, basename
         self.logger.info("Saving checkpoint to {}".format(save_file))
-        with self.path_manager.open(save_file, "wb") as f:
+        with open(save_file, "wb") as f:
             torch.save(data, f)
         self.tag_last_checkpoint(basename)
 
@@ -121,7 +122,7 @@ class FSDPCheckpointer(Checkpointer):
             bool: whether a checkpoint exists in the target directory.
         """
         save_file = os.path.join(self.save_dir, f"last_checkpoint.{rankstr()}")
-        return self.path_manager.exists(save_file)
+        return os.path.exists(save_file)
 
     def get_checkpoint_file(self) -> str:
         """
@@ -130,11 +131,13 @@ class FSDPCheckpointer(Checkpointer):
         """
         save_file = os.path.join(self.save_dir, f"last_checkpoint.{rankstr()}")
         try:
-            with self.path_manager.open(save_file, "r") as f:
+            with open(save_file, "r") as f:
                 last_saved = f.read().strip()
         except IOError:
             # if file doesn't exist, maybe because it has just been
             # deleted by a separate process
+            return ""
+        if not last_saved:
             return ""
         # pyre-fixme[6]: For 2nd param expected `Union[PathLike[str], str]` but got
         #  `Union[bytes, str]`.
@@ -150,7 +153,7 @@ class FSDPCheckpointer(Checkpointer):
         if distributed.is_enabled():
             torch.distributed.barrier()
         save_file = os.path.join(self.save_dir, f"last_checkpoint.{rankstr()}")
-        with self.path_manager.open(save_file, "w") as f:
+        with open(save_file, "w") as f:
             f.write(last_filename_basename)  # pyre-ignore
 
 
