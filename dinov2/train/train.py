@@ -202,6 +202,8 @@ def do_train(cfg, model, resume=False):
             cfg.crops.local_crops_number,
             global_crops_size=cfg.crops.global_crops_size,
             local_crops_size=cfg.crops.local_crops_size,
+            global_crops_hard_samples=cfg.crops.global_crops_hard_samples,
+            local_crops_hard_samples=cfg.crops.local_crops_hard_samples,
         )
 
     collate_fn = partial(

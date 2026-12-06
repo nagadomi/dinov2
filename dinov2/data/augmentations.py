@@ -6,6 +6,7 @@
 import logging
 
 from torchvision import transforms
+from torchvision.transforms import functional as TF
 
 from .transforms import (
     GaussianBlur,
@@ -16,6 +17,45 @@ from .transforms import (
 logger = logging.getLogger("dinov2")
 
 
+class RandomResizedHardExampleCrop:
+    """RandomResizedCrop that draws multiple candidates and picks the one with highest color std."""
+
+    def __init__(
+        self,
+        size,
+        scale=(0.08, 1.0),
+        ratio=(3.0 / 4.0, 4.0 / 3.0),
+        interpolation=transforms.InterpolationMode.BICUBIC,
+        samples=1,
+    ):
+        self.size = (size, size) if isinstance(size, int) else tuple(size)
+        self.scale = scale
+        self.ratio = ratio
+        self.interpolation = interpolation
+        self.samples = max(int(samples), 1)
+
+    def __call__(self, img, img_tensor=None):
+        if self.samples <= 1:
+            i, j, h, w = transforms.RandomResizedCrop.get_params(img, self.scale, self.ratio)
+            return TF.resized_crop(img, i, j, h, w, self.size, self.interpolation)
+
+        xt = img_tensor if img_tensor is not None else TF.pil_to_tensor(img)
+        best_params = None
+        best_std = -1.0
+        for _ in range(self.samples):
+            i, j, h, w = transforms.RandomResizedCrop.get_params(img, self.scale, self.ratio)
+            # Subsample large crops to keep std computation fast regardless of source resolution.
+            step = max(min(h, w) // 64, 1)
+            rect = xt[:, i : i + h : step, j : j + w : step].float()
+            color_std = rect.std(dim=(1, 2), correction=0).sum().item()
+            if best_params is None or color_std > best_std:
+                best_std = color_std
+                best_params = (i, j, h, w)
+
+        i, j, h, w = best_params
+        return TF.resized_crop(img, i, j, h, w, self.size, self.interpolation)
+
+
 class DataAugmentationDINO(object):
     def __init__(
         self,
@@ -24,12 +64,16 @@ class DataAugmentationDINO(object):
         local_crops_number,
         global_crops_size=224,
         local_crops_size=96,
+        global_crops_hard_samples=1,
+        local_crops_hard_samples=1,
     ):
         self.global_crops_scale = global_crops_scale
         self.local_crops_scale = local_crops_scale
         self.local_crops_number = local_crops_number
         self.global_crops_size = global_crops_size
         self.local_crops_size = local_crops_size
+        self.global_crops_hard_samples = global_crops_hard_samples
+        self.local_crops_hard_samples = local_crops_hard_samples
 
         logger.info("###################################")
         logger.info("Using data augmentation parameters:")
@@ -38,26 +82,24 @@ class DataAugmentationDINO(object):
         logger.info(f"local_crops_number: {local_crops_number}")
         logger.info(f"global_crops_size: {global_crops_size}")
         logger.info(f"local_crops_size: {local_crops_size}")
+        logger.info(f"global_crops_hard_samples: {global_crops_hard_samples}")
+        logger.info(f"local_crops_hard_samples: {local_crops_hard_samples}")
         logger.info("###################################")
 
         # random resized crop and flip
-        self.geometric_augmentation_global = transforms.Compose(
-            [
-                transforms.RandomResizedCrop(
-                    global_crops_size, scale=global_crops_scale, interpolation=transforms.InterpolationMode.BICUBIC
-                ),
-                transforms.RandomHorizontalFlip(p=0.5),
-            ]
+        self.global_crop = RandomResizedHardExampleCrop(
+            global_crops_size,
+            scale=global_crops_scale,
+            interpolation=transforms.InterpolationMode.BICUBIC,
+            samples=global_crops_hard_samples,
         )
-
-        self.geometric_augmentation_local = transforms.Compose(
-            [
-                transforms.RandomResizedCrop(
-                    local_crops_size, scale=local_crops_scale, interpolation=transforms.InterpolationMode.BICUBIC
-                ),
-                transforms.RandomHorizontalFlip(p=0.5),
-            ]
+        self.local_crop = RandomResizedHardExampleCrop(
+            local_crops_size,
+            scale=local_crops_scale,
+            interpolation=transforms.InterpolationMode.BICUBIC,
+            samples=local_crops_hard_samples,
         )
+        self.random_flip = transforms.RandomHorizontalFlip(p=0.5)
 
         # color distorsions / blurring
         color_jittering = transforms.Compose(
@@ -96,11 +138,18 @@ class DataAugmentationDINO(object):
     def __call__(self, image):
         output = {}
 
+        # Convert to uint8 tensor once per image when hard-example crop selection is enabled.
+        img_tensor = (
+            TF.pil_to_tensor(image)
+            if (self.global_crops_hard_samples > 1 or self.local_crops_hard_samples > 1)
+            else None
+        )
+
         # global crops:
-        im1_base = self.geometric_augmentation_global(image)
+        im1_base = self.random_flip(self.global_crop(image, img_tensor=img_tensor))
         global_crop_1 = self.global_transfo1(im1_base)
 
-        im2_base = self.geometric_augmentation_global(image)
+        im2_base = self.random_flip(self.global_crop(image, img_tensor=img_tensor))
         global_crop_2 = self.global_transfo2(im2_base)
 
         output["global_crops"] = [global_crop_1, global_crop_2]
@@ -110,7 +159,8 @@ class DataAugmentationDINO(object):
 
         # local crops:
         local_crops = [
-            self.local_transfo(self.geometric_augmentation_local(image)) for _ in range(self.local_crops_number)
+            self.local_transfo(self.random_flip(self.local_crop(image, img_tensor=img_tensor)))
+            for _ in range(self.local_crops_number)
         ]
         output["local_crops"] = local_crops
         output["offsets"] = ()

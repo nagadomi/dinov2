@@ -119,5 +119,7 @@ crops:
   - 0.32
   global_crops_size: 224
   local_crops_size: 96
+  global_crops_hard_samples: 1
+  local_crops_hard_samples: 1
 evaluation:
   eval_period_iterations: 12500
