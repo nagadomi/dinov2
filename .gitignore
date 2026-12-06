@@ -9,3 +9,9 @@ dist/
 *.swp
 
 .vscode/
+
+*~
+.venv
+/data/
+/checkpoints/
+/output*
