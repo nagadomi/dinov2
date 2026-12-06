@@ -176,15 +176,13 @@ class MemEffAttention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
 
     def forward(self, x: Tensor, H, W) -> Tensor:
-        from xformers.ops import memory_efficient_attention, unbind
-
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads)
+        q, k, v = torch.unbind(qkv, 2)
+        q, k, v = [t.transpose(1, 2) for t in (q, k, v)]
 
-        q, k, v = unbind(qkv, 2)
-
-        x = memory_efficient_attention(q, k, v)
-        x = x.reshape([B, N, C])
+        x = F.scaled_dot_product_attention(q, k, v)
+        x = x.transpose(1, 2).contiguous().view(B, N, C)
 
         x = self.proj(x)
         x = self.proj_drop(x)

@@ -5,7 +5,6 @@
 
 from functools import partial
 import logging
-import os
 
 import torch
 from torch import nn
@@ -16,16 +15,6 @@ from dinov2.layers import DINOHead
 import dinov2.distributed as distributed
 from dinov2.utils.utils import has_batchnorms
 from dinov2.utils.param_groups import get_params_groups_with_decay, fuse_params_groups
-
-
-XFORMERS_ENABLED = os.environ.get("XFORMERS_DISABLED") is None
-try:
-    if XFORMERS_ENABLED:
-        from xformers.ops import fmha
-    else:
-        raise ImportError
-except ImportError:
-    fmha = None
 
 
 logger = logging.getLogger("dinov2")
@@ -280,14 +269,10 @@ class SSLMetaArch(nn.Module):
                     ]
 
             # 2: run
-            if fmha is not None:
-                _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
-                outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
-            else:
-                cat_inputs = torch.cat(inputs_for_student_head_list, dim=1)
-                cat_outputs = self.student.dino_head(cat_inputs)
-                split_sizes = [t.shape[1] for t in inputs_for_student_head_list]
-                outputs_list = list(torch.split(cat_outputs, split_sizes, dim=1))
+            cat_inputs = torch.cat(inputs_for_student_head_list, dim=1)
+            cat_outputs = self.student.dino_head(cat_inputs)
+            split_sizes = [t.shape[1] for t in inputs_for_student_head_list]
+            outputs_list = list(torch.split(cat_outputs, split_sizes, dim=1))
 
             # 3a: local crops cls tokens
             student_local_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)
