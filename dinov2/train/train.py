@@ -15,7 +15,7 @@ import torch
 from dinov2.data import make_dataset
 from dinov2.data import collate_data_and_cast, DataAugmentationDINO, CellAugmentationDINO, MaskingGenerator
 import dinov2.distributed as distributed
-from dinov2.logging import MetricLogger
+from dinov2.logging import MetricLogger, SmoothedValue
 from dinov2.utils.config import setup
 from dinov2.utils.utils import CosineScheduler
 
@@ -245,6 +245,8 @@ def do_train(cfg, model, resume=False):
     logger.info("Starting training from iteration {}".format(start_iter))
     metrics_file = os.path.join(cfg.train.output_dir, "training_metrics.json")
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
+    metric_logger.add_meter("lr", SmoothedValue(window_size=1, fmt="{value:.2E}"))
+    metric_logger.add_meter("last_layer_lr", SmoothedValue(window_size=1, fmt="{value:.2E}"))
     header = "Training"
 
     data_iter = iter(data_loader)
