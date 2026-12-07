@@ -51,5 +51,6 @@ crops:
   local_crops_hard_samples: 8
   disable_blur: false
   blur_radius_max: 0.7
+  disable_solarize: true
 evaluation:
   eval_period_iterations: 6250
