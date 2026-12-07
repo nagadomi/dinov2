@@ -199,6 +199,7 @@ def do_train(cfg, model, resume=False):
             global_crops_hard_samples=cfg.crops.global_crops_hard_samples,
             local_crops_hard_samples=cfg.crops.local_crops_hard_samples,
             disable_blur=cfg.crops.disable_blur,
+            blur_radius_max=cfg.crops.blur_radius_max,
         )
 
     collate_fn = partial(

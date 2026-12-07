@@ -67,6 +67,7 @@ class DataAugmentationDINO(object):
         global_crops_hard_samples=1,
         local_crops_hard_samples=1,
         disable_blur=False,
+        blur_radius_max=2.0,
     ):
         self.global_crops_scale = global_crops_scale
         self.local_crops_scale = local_crops_scale
@@ -76,6 +77,7 @@ class DataAugmentationDINO(object):
         self.global_crops_hard_samples = global_crops_hard_samples
         self.local_crops_hard_samples = local_crops_hard_samples
         self.disable_blur = disable_blur
+        self.blur_radius_max = blur_radius_max
 
         logger.info("###################################")
         logger.info("Using data augmentation parameters:")
@@ -87,6 +89,7 @@ class DataAugmentationDINO(object):
         logger.info(f"global_crops_hard_samples: {global_crops_hard_samples}")
         logger.info(f"local_crops_hard_samples: {local_crops_hard_samples}")
         logger.info(f"disable_blur: {disable_blur}")
+        logger.info(f"blur_radius_max: {blur_radius_max}")
         logger.info("###################################")
 
         # random resized crop and flip
@@ -130,14 +133,16 @@ class DataAugmentationDINO(object):
             )
             self.local_transfo = transforms.Compose([color_jittering, self.normalize])
         else:
-            global_transfo1_extra = GaussianBlur(p=1.0)
+            radius_min = 0.1
+            assert radius_min < blur_radius_max, f"blur_radius_max must be > {radius_min}, got {blur_radius_max}"
+            global_transfo1_extra = GaussianBlur(p=1.0, radius_min=radius_min, radius_max=blur_radius_max)
             global_transfo2_extra = transforms.Compose(
                 [
-                    GaussianBlur(p=0.1),
+                    GaussianBlur(p=0.1, radius_min=radius_min, radius_max=blur_radius_max),
                     transforms.RandomSolarize(threshold=128, p=0.2),
                 ]
             )
-            local_transfo_extra = GaussianBlur(p=0.5)
+            local_transfo_extra = GaussianBlur(p=0.5, radius_min=radius_min, radius_max=blur_radius_max)
             self.global_transfo1 = transforms.Compose([color_jittering, global_transfo1_extra, self.normalize])
             self.global_transfo2 = transforms.Compose([color_jittering, global_transfo2_extra, self.normalize])
             self.local_transfo = transforms.Compose([color_jittering, local_transfo_extra, self.normalize])
