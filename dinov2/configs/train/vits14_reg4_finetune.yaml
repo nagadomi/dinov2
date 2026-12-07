@@ -6,8 +6,9 @@ compute_precision:
         param_dtype: fp16
 train:
   dataset_path: ImageDir:root=data/train
+  OFFICIAL_EPOCH_LENGTH: 1000
   batch_size_per_gpu: 8
-  grad_accum_steps: 16
+  grad_accum_steps: 4
   num_workers: 8
   centering: "centering"
 student:

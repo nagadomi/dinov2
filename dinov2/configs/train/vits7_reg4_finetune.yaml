@@ -6,6 +6,7 @@ compute_precision:
         param_dtype: fp16
 train:
   dataset_path: ImageDir:root=data/train
+  OFFICIAL_EPOCH_LENGTH: 500
   batch_size_per_gpu: 4
   grad_accum_steps: 8
   num_workers: 8
@@ -45,8 +46,8 @@ crops:
   local_crops_scale:
   - 0.05
   - 0.32
-  global_crops_size: 224
-  local_crops_size: 70
+  global_crops_size: 336
+  local_crops_size: 98
   global_crops_hard_samples: 4
   local_crops_hard_samples: 8
   disable_blur: false
