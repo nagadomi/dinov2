@@ -459,8 +459,11 @@ class SSLMetaArch(nn.Module):
 
     def get_params_groups(self):
         all_params_groups = []
-        for m in self.student.values():
-            all_params_groups += self.get_maybe_fused_params_for_submodel(m)
+        for k, m in self.student.items():
+            groups = list(self.get_maybe_fused_params_for_submodel(m))
+            for g in groups:
+                g["is_backbone"] = k == "backbone"
+            all_params_groups += groups
         return all_params_groups
 
     def prepare_for_distributed_training(self):

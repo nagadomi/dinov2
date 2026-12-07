@@ -34,6 +34,7 @@ optim:
   weight_decay_end: 0.4
   clip_grad: 3.0
   freeze_last_layer_epochs: 1
+  freeze_backbone_epochs: 2
   patch_embed_lr_mult: 0.2
   layerwise_decay: 0.9
 crops:

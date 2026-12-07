@@ -93,10 +93,14 @@ def build_schedulers(cfg):
     momentum_schedule = CosineScheduler(**momentum)
     teacher_temp_schedule = CosineScheduler(**teacher_temp)
     last_layer_lr_schedule = CosineScheduler(**lr)
+    backbone_lr_schedule = CosineScheduler(**lr)
 
     last_layer_lr_schedule.schedule[
         : cfg.optim["freeze_last_layer_epochs"] * OFFICIAL_EPOCH_LENGTH
     ] = 0  # mimicking the original schedules
+    backbone_lr_schedule.schedule[
+        : cfg.optim.get("freeze_backbone_epochs", 0) * OFFICIAL_EPOCH_LENGTH
+    ] = 0
 
     logger.info("Schedulers ready.")
 
@@ -106,16 +110,24 @@ def build_schedulers(cfg):
         momentum_schedule,
         teacher_temp_schedule,
         last_layer_lr_schedule,
+        backbone_lr_schedule,
     )
 
 
-def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr):
+def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, backbone_lr):
     for param_group in optimizer.param_groups:
         is_last_layer = param_group["is_last_layer"]
+        is_backbone = param_group.get("is_backbone", False)
         lr_multiplier = param_group["lr_multiplier"]
         wd_multiplier = param_group["wd_multiplier"]
         param_group["weight_decay"] = wd * wd_multiplier
-        param_group["lr"] = (last_layer_lr if is_last_layer else lr) * lr_multiplier
+        if is_last_layer:
+            base_lr = last_layer_lr
+        elif is_backbone:
+            base_lr = backbone_lr
+        else:
+            base_lr = lr
+        param_group["lr"] = base_lr * lr_multiplier
 
 
 def do_test(cfg, model, iteration):
@@ -144,6 +156,7 @@ def do_train(cfg, model, resume=False):
         momentum_schedule,
         teacher_temp_schedule,
         last_layer_lr_schedule,
+        backbone_lr_schedule,
     ) = build_schedulers(cfg)
 
     # checkpointer
@@ -248,8 +261,10 @@ def do_train(cfg, model, resume=False):
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
     metric_logger.add_meter("lr", SmoothedValue(window_size=1, fmt="{value:.2E}"))
     metric_logger.add_meter("last_layer_lr", SmoothedValue(window_size=1, fmt="{value:.2E}"))
+    metric_logger.add_meter("backbone_lr", SmoothedValue(window_size=1, fmt="{value:.2E}"))
     header = "Training"
 
+    freeze_backbone_iters = cfg.optim.get("freeze_backbone_epochs", 0) * OFFICIAL_EPOCH_LENGTH
     data_iter = iter(data_loader)
     for _ in metric_logger.log_every(
         range(start_iter, max_iter),
@@ -268,7 +283,8 @@ def do_train(cfg, model, resume=False):
         mom = momentum_schedule[iteration]
         teacher_temp = teacher_temp_schedule[iteration]
         last_layer_lr = last_layer_lr_schedule[iteration]
-        apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
+        backbone_lr = backbone_lr_schedule[iteration]
+        apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, backbone_lr)
 
         # compute losses (stream micro-batches sequentially to overlap CPU prefetch and GPU compute)
 
@@ -289,6 +305,11 @@ def do_train(cfg, model, resume=False):
                 loss_dict[k] = loss_dict[k] + v.detach() if k in loss_dict else v.detach()
         model.apply_center_update()
         loss_dict = {k: v / grad_accum_steps for k, v in loss_dict.items()}
+
+        if iteration < freeze_backbone_iters:
+            # Clear backbone grads so neither weights nor AdamW moments are touched during head warmup.
+            for p in model.student.backbone.parameters():
+                p.grad = None
 
         # clip gradients
 
@@ -325,6 +346,7 @@ def do_train(cfg, model, resume=False):
         metric_logger.update(wd=wd)
         metric_logger.update(mom=mom)
         metric_logger.update(last_layer_lr=last_layer_lr)
+        metric_logger.update(backbone_lr=backbone_lr)
         metric_logger.update(current_batch_size=current_batch_size)
         metric_logger.update(total_loss=losses_reduced, **loss_dict_reduced)
 

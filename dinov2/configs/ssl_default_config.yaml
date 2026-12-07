@@ -105,6 +105,7 @@ optim:
   min_lr: 1.0e-06
   clip_grad: 3.0
   freeze_last_layer_epochs: 1
+  freeze_backbone_epochs: 0
   scaling_rule: sqrt_wrt_1024
   patch_embed_lr_mult: 0.2
   layerwise_decay: 0.9
