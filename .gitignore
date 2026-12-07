@@ -14,4 +14,4 @@ dist/
 .venv
 /data/
 /checkpoints/
-/output*
+/models/
