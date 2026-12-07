@@ -19,23 +19,20 @@ class ImageDir(ExtendedVisionDataset):
         self,
         *,
         root: str,
-        split: Optional[str] = None,
         transforms: Optional[Callable] = None,
         transform: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
     ) -> None:
         super().__init__(root, transforms, transform, target_transform)
-        self._split = split
-        target_dir = os.path.join(self.root, split.lower()) if split else self.root
-        if not os.path.isdir(target_dir):
-            raise ValueError(f'Image directory does not exist: "{target_dir}"')
+        if not os.path.isdir(self.root):
+            raise ValueError(f'Image directory does not exist: "{self.root}"')
 
-        filenames: List[str] = [f for f in os.listdir(target_dir) if f.lower().endswith(IMAGE_EXTENSIONS)]
+        filenames: List[str] = [f for f in os.listdir(self.root) if f.lower().endswith(IMAGE_EXTENSIONS)]
         filenames.sort()
         if not filenames:
-            raise ValueError(f'No supported image files found in "{target_dir}"')
+            raise ValueError(f'No supported image files found in "{self.root}"')
 
-        self._base_dir = target_dir
+        self._base_dir = self.root
         self._filenames = filenames
 
     def get_image_data(self, index: int) -> bytes:

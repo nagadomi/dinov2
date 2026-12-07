@@ -5,7 +5,7 @@ compute_precision:
       mixed_precision:
         param_dtype: fp16
 train:
-  dataset_path: ImageDir:split=train:root=data
+  dataset_path: ImageDir:root=data/train
   batch_size_per_gpu: 8
   grad_accum_steps: 16
   num_workers: 8
