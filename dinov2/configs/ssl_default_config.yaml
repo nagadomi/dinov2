@@ -122,5 +122,6 @@ crops:
   local_crops_size: 96
   global_crops_hard_samples: 1
   local_crops_hard_samples: 1
+  disable_blur: false
 evaluation:
   eval_period_iterations: 12500

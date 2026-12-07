@@ -66,6 +66,7 @@ class DataAugmentationDINO(object):
         local_crops_size=96,
         global_crops_hard_samples=1,
         local_crops_hard_samples=1,
+        disable_blur=False,
     ):
         self.global_crops_scale = global_crops_scale
         self.local_crops_scale = local_crops_scale
@@ -74,6 +75,7 @@ class DataAugmentationDINO(object):
         self.local_crops_size = local_crops_size
         self.global_crops_hard_samples = global_crops_hard_samples
         self.local_crops_hard_samples = local_crops_hard_samples
+        self.disable_blur = disable_blur
 
         logger.info("###################################")
         logger.info("Using data augmentation parameters:")
@@ -84,6 +86,7 @@ class DataAugmentationDINO(object):
         logger.info(f"local_crops_size: {local_crops_size}")
         logger.info(f"global_crops_hard_samples: {global_crops_hard_samples}")
         logger.info(f"local_crops_hard_samples: {local_crops_hard_samples}")
+        logger.info(f"disable_blur: {disable_blur}")
         logger.info("###################################")
 
         # random resized crop and flip
@@ -112,17 +115,6 @@ class DataAugmentationDINO(object):
             ]
         )
 
-        global_transfo1_extra = GaussianBlur(p=1.0)
-
-        global_transfo2_extra = transforms.Compose(
-            [
-                GaussianBlur(p=0.1),
-                transforms.RandomSolarize(threshold=128, p=0.2),
-            ]
-        )
-
-        local_transfo_extra = GaussianBlur(p=0.5)
-
         # normalization
         self.normalize = transforms.Compose(
             [
@@ -131,9 +123,24 @@ class DataAugmentationDINO(object):
             ]
         )
 
-        self.global_transfo1 = transforms.Compose([color_jittering, global_transfo1_extra, self.normalize])
-        self.global_transfo2 = transforms.Compose([color_jittering, global_transfo2_extra, self.normalize])
-        self.local_transfo = transforms.Compose([color_jittering, local_transfo_extra, self.normalize])
+        if disable_blur:
+            self.global_transfo1 = transforms.Compose([color_jittering, self.normalize])
+            self.global_transfo2 = transforms.Compose(
+                [color_jittering, transforms.RandomSolarize(threshold=128, p=0.2), self.normalize]
+            )
+            self.local_transfo = transforms.Compose([color_jittering, self.normalize])
+        else:
+            global_transfo1_extra = GaussianBlur(p=1.0)
+            global_transfo2_extra = transforms.Compose(
+                [
+                    GaussianBlur(p=0.1),
+                    transforms.RandomSolarize(threshold=128, p=0.2),
+                ]
+            )
+            local_transfo_extra = GaussianBlur(p=0.5)
+            self.global_transfo1 = transforms.Compose([color_jittering, global_transfo1_extra, self.normalize])
+            self.global_transfo2 = transforms.Compose([color_jittering, global_transfo2_extra, self.normalize])
+            self.local_transfo = transforms.Compose([color_jittering, local_transfo_extra, self.normalize])
 
     def __call__(self, image):
         output = {}
