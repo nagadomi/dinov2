@@ -1,0 +1,53 @@
+compute_precision:
+  grad_scaler: true
+  student:
+    backbone:
+      mixed_precision:
+        param_dtype: fp16
+train:
+  dataset_path: ImageDir:split=train:root=data
+  batch_size_per_gpu: 4
+  grad_accum_steps: 8
+  num_workers: 8
+  centering: "centering"
+student:
+  arch: vit_small
+  patch_size: 7
+  num_register_tokens: 4
+  drop_path_rate: 0.1
+  interpolate_antialias: true
+  interpolate_offset: 0.0
+  block_chunks: 0
+  pretrained_weights: checkpoints/dinov2_vits7_reg4_pretrain.pth
+teacher:
+  momentum_teacher: 0.996
+  final_momentum_teacher: 1.0
+  warmup_teacher_temp: 0.04
+  teacher_temp: 0.07
+  warmup_teacher_temp_epochs: 10
+optim:
+  epochs: 40
+  warmup_epochs: 4
+  base_lr: 0.0005  # scaled by sqrt(batch_size / 1024)
+  min_lr: 1.0e-06
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  clip_grad: 3.0
+  freeze_last_layer_epochs: 1
+  patch_embed_lr_mult: 0.2
+  layerwise_decay: 0.9
+crops:
+  global_crops_scale:
+  - 0.32
+  - 1.0
+  local_crops_number: 8
+  local_crops_scale:
+  - 0.05
+  - 0.32
+  global_crops_size: 224
+  local_crops_size: 70
+  global_crops_hard_samples: 4
+  local_crops_hard_samples: 8
+  disable_blur: false
+evaluation:
+  eval_period_iterations: 6250
