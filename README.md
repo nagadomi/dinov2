@@ -1,3 +1,44 @@
+## Quick Start (Single-GPU Finetuning)
+
+1. Download pretrained ViT-S/14 reg4 weights:
+
+```shell
+python scripts/download_pretrained.py
+```
+
+2. (Optional) Convert weights to `patch_size=7`:
+
+```shell
+python scripts/resize_patch_embed.py \
+    checkpoints/dinov2_vits14_reg4_pretrain.pth \
+    checkpoints/dinov2_vits7_reg4_pretrain.pth \
+    --patch-size 7
+```
+
+3. Train:
+
+```shell
+# ViT-S/14 reg4
+PYTHONPATH=. python dinov2/train/train.py \
+    --config-file dinov2/configs/train/vits14_reg4_finetune.yaml \
+    --output-dir ./models/my_model \
+    train.dataset_path=ImageDir:root=/path/to/images
+
+# ViT-S/7 reg4
+PYTHONPATH=. python dinov2/train/train.py \
+    --config-file dinov2/configs/train/vits7_reg4_finetune.yaml \
+    --output-dir ./models/my_model_p7 \
+    train.dataset_path=ImageDir:root=/path/to/images
+```
+
+4. Export teacher backbone weights to official pretrained `.pth` format:
+
+```shell
+python scripts/export_pretrained.py ./models/my_model
+```
+
+---
+
 :new: [2025-12-18] *Added support for loading XRay-DINO backbone following [Advancing human-centric AI for robust X-ray analysis through holistic self-supervised learning](https://arxiv.org/pdf/2405.01469), more details are [here](#pretrained-backbone-xray-dino)*
 
 :new: [2025-12-16] *Added Channel-Adaptive DINO code following [Scaling Channel-Adaptive Self-Supervised Learning](https://openreview.net/forum?id=pT8sgtRVAf), more details are [here](#dinov2-for-biology)*
