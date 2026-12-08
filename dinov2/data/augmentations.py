@@ -69,6 +69,7 @@ class DataAugmentationDINO(object):
         disable_blur=False,
         blur_radius_max=2.0,
         disable_solarize=False,
+        color_jitter=(0.4, 0.4, 0.2, 0.1),
     ):
         self.global_crops_scale = global_crops_scale
         self.local_crops_scale = local_crops_scale
@@ -80,6 +81,10 @@ class DataAugmentationDINO(object):
         self.disable_blur = disable_blur
         self.blur_radius_max = blur_radius_max
         self.disable_solarize = disable_solarize
+        self.color_jitter = tuple(color_jitter)
+        assert len(self.color_jitter) == 4, (
+            f"color_jitter must have 4 elements (brightness, contrast, saturation, hue), got {self.color_jitter}"
+        )
 
         logger.info("###################################")
         logger.info("Using data augmentation parameters:")
@@ -93,6 +98,7 @@ class DataAugmentationDINO(object):
         logger.info(f"disable_blur: {disable_blur}")
         logger.info(f"blur_radius_max: {blur_radius_max}")
         logger.info(f"disable_solarize: {disable_solarize}")
+        logger.info(f"color_jitter: {self.color_jitter}")
         logger.info("###################################")
 
         # random resized crop and flip
@@ -111,15 +117,17 @@ class DataAugmentationDINO(object):
         self.random_flip = transforms.RandomHorizontalFlip(p=0.5)
 
         # color distorsions / blurring
-        color_jittering = transforms.Compose(
-            [
+        brightness, contrast, saturation, hue = self.color_jitter
+        color_transforms = []
+        if any(v > 0 for v in self.color_jitter):
+            color_transforms.append(
                 transforms.RandomApply(
-                    [transforms.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.2, hue=0.1)],
+                    [transforms.ColorJitter(brightness=brightness, contrast=contrast, saturation=saturation, hue=hue)],
                     p=0.8,
-                ),
-                transforms.RandomGrayscale(p=0.2),
-            ]
-        )
+                )
+            )
+        color_transforms.append(transforms.RandomGrayscale(p=0.2))
+        color_jittering = transforms.Compose(color_transforms)
 
         # normalization
         self.normalize = transforms.Compose(

@@ -214,6 +214,7 @@ def do_train(cfg, model, resume=False):
             disable_blur=cfg.crops.disable_blur,
             blur_radius_max=cfg.crops.blur_radius_max,
             disable_solarize=cfg.crops.disable_solarize,
+            color_jitter=cfg.crops.color_jitter,
         )
 
     collate_fn = partial(

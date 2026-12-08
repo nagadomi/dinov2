@@ -53,5 +53,6 @@ crops:
   disable_blur: false
   blur_radius_max: 0.7
   disable_solarize: true
+  color_jitter: [0.1, 0.1, 0.2, 0.1]  # brightness, contrast, saturation, hue
 evaluation:
   eval_period_iterations: 6250
