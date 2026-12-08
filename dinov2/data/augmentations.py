@@ -56,6 +56,42 @@ class RandomResizedHardExampleCrop:
         return TF.resized_crop(img, i, j, h, w, self.size, self.interpolation)
 
 
+class RandomHardExampleCrop:
+    """Fixed-size RandomCrop (no scaling) that picks the candidate with highest RGB std."""
+
+    def __init__(self, size, samples=1):
+        self.size = (size, size) if isinstance(size, int) else tuple(size)
+        self.samples = max(int(samples), 1)
+
+    def __call__(self, img, img_tensor=None):
+        th, tw = self.size
+        iw, ih = img.size
+        if iw < tw or ih < th:
+            scale = max(tw / iw, th / ih)
+            new_h, new_w = max(th, int(round(ih * scale))), max(tw, int(round(iw * scale)))
+            img = TF.resize(img, [new_h, new_w], interpolation=transforms.InterpolationMode.NEAREST)
+            img_tensor = None
+
+        if self.samples <= 1:
+            i, j, h, w = transforms.RandomCrop.get_params(img, self.size)
+            return TF.crop(img, i, j, h, w)
+
+        xt = img_tensor if img_tensor is not None else TF.pil_to_tensor(img)
+        best_params = None
+        best_std = -1.0
+        for _ in range(self.samples):
+            i, j, h, w = transforms.RandomCrop.get_params(img, self.size)
+            step = max(min(h, w) // 64, 1)
+            rect = xt[:, i : i + h : step, j : j + w : step].float()
+            color_std = rect.std(dim=(1, 2), correction=0).sum().item()
+            if best_params is None or color_std > best_std:
+                best_std = color_std
+                best_params = (i, j, h, w)
+
+        i, j, h, w = best_params
+        return TF.crop(img, i, j, h, w)
+
+
 class DataAugmentationDINO(object):
     def __init__(
         self,
@@ -114,6 +150,14 @@ class DataAugmentationDINO(object):
             interpolation=transforms.InterpolationMode.BICUBIC,
             samples=local_crops_hard_samples,
         )
+        self.global_crop_nearest = RandomHardExampleCrop(
+            global_crops_size,
+            samples=global_crops_hard_samples,
+        )
+        self.local_crop_nearest = RandomHardExampleCrop(
+            local_crops_size,
+            samples=local_crops_hard_samples,
+        )
         self.random_flip = transforms.RandomHorizontalFlip(p=0.5)
 
         # color distorsions / blurring
@@ -159,8 +203,18 @@ class DataAugmentationDINO(object):
         self.global_transfo2 = transforms.Compose(global2_transforms)
         self.local_transfo = transforms.Compose(local_transforms)
 
+        # Nearest / pixel-art transforms: always skip GaussianBlur to preserve sharp block edges.
+        self.nearest_transfo1 = transforms.Compose([color_jittering, self.normalize])
+        nearest2_transforms = [color_jittering]
+        if not disable_solarize:
+            nearest2_transforms.append(transforms.RandomSolarize(threshold=128, p=0.2))
+        nearest2_transforms.append(self.normalize)
+        self.nearest_transfo2 = transforms.Compose(nearest2_transforms)
+        self.nearest_local_transfo = transforms.Compose([color_jittering, self.normalize])
+
     def __call__(self, image):
         output = {}
+        is_nearest = bool(getattr(image, "info", {}).get("nearest", False))
 
         # Convert to uint8 tensor once per image when hard-example crop selection is enabled.
         img_tensor = (
@@ -169,12 +223,25 @@ class DataAugmentationDINO(object):
             else None
         )
 
-        # global crops:
-        im1_base = self.random_flip(self.global_crop(image, img_tensor=img_tensor))
-        global_crop_1 = self.global_transfo1(im1_base)
+        if is_nearest:
+            global_crop = self.global_crop_nearest
+            local_crop = self.local_crop_nearest
+            global_transfo1 = self.nearest_transfo1
+            global_transfo2 = self.nearest_transfo2
+            local_transfo = self.nearest_local_transfo
+        else:
+            global_crop = self.global_crop
+            local_crop = self.local_crop
+            global_transfo1 = self.global_transfo1
+            global_transfo2 = self.global_transfo2
+            local_transfo = self.local_transfo
 
-        im2_base = self.random_flip(self.global_crop(image, img_tensor=img_tensor))
-        global_crop_2 = self.global_transfo2(im2_base)
+        # global crops:
+        im1_base = self.random_flip(global_crop(image, img_tensor=img_tensor))
+        global_crop_1 = global_transfo1(im1_base)
+
+        im2_base = self.random_flip(global_crop(image, img_tensor=img_tensor))
+        global_crop_2 = global_transfo2(im2_base)
 
         output["global_crops"] = [global_crop_1, global_crop_2]
 
@@ -183,7 +250,7 @@ class DataAugmentationDINO(object):
 
         # local crops:
         local_crops = [
-            self.local_transfo(self.random_flip(self.local_crop(image, img_tensor=img_tensor)))
+            local_transfo(self.random_flip(local_crop(image, img_tensor=img_tensor)))
             for _ in range(self.local_crops_number)
         ]
         output["local_crops"] = local_crops
