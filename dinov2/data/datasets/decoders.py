@@ -44,8 +44,12 @@ class ImageDataDecoder(Decoder):
         self._image_data = image_data
 
     def decode(self) -> Image:
-        f = BytesIO(self._image_data)
-        return Image.open(f).convert(mode="RGB")
+        with Image.open(BytesIO(self._image_data)) as img:
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                return Image.alpha_composite(bg, rgba).convert(mode="RGB")
+            return img.convert(mode="RGB")
 
 
 class TargetDecoder(Decoder):
