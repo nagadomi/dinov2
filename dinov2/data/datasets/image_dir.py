@@ -11,7 +11,7 @@ from .extended import ExtendedVisionDataset
 
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
-NEAREST_MARKER = "__NEAREST_"
+NEAREST_MARKERS = ("__NEAREST_", "__SCREENTONE_")
 
 
 class ImageDir(ExtendedVisionDataset):
@@ -52,7 +52,8 @@ class ImageDir(ExtendedVisionDataset):
         except Exception as e:
             raise RuntimeError(f"can not read image for sample {index}") from e
 
-        if NEAREST_MARKER in self._filenames[index] and hasattr(image, "info"):
+        filename = self._filenames[index]
+        if any(marker in filename for marker in NEAREST_MARKERS) and hasattr(image, "info"):
             image.info["nearest"] = True
 
         target = TargetDecoder(self.get_target(index)).decode()
